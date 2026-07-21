@@ -1,0 +1,17 @@
+# Kişisel veri / kayıt dosyası (katılımcı isimleri içerebilir, repoya gitmemeli)
+egitimler_veri.json
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# PyInstaller çıktıları
+build/
+dist/
+*.spec
+
+# İşletim sistemi dosyaları
+.DS_Store
+Thumbs.db
