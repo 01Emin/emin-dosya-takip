@@ -10,7 +10,9 @@ import tkinter as tk
 from tkinter import ttk, filedialog, messagebox, simpledialog
 import pandas as pd
 import os
+import re
 import json
+import difflib
 from datetime import datetime
 
 # openpyxl, güzel formatlanmış Excel raporu için kullanılıyor
@@ -18,6 +20,82 @@ from openpyxl import Workbook
 from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 
 VERI_DOSYASI = "egitimler_veri.json"
+
+# Bulanık eşleşme (yazım hatası toleransı) için benzerlik eşiği.
+# 1.0 = birebir aynı, 0.0 = alakasız. 0.80 pratikte 1-2 harflik farkları yakalar.
+BULANIK_ESIK = 0.80
+
+
+# ---------------------------------------------------------------------------
+# Türkçe karakterlere duyarlı normalleştirme
+# ---------------------------------------------------------------------------
+def turkce_normallestir(metin):
+    """
+    Python'un standart .lower() fonksiyonu Türkçe İ/I harflerini yanlış
+    küçültür (İ -> 'i̇' iki karakter, I -> 'i' - oysa 'ı' olmalı).
+    Bu yüzden karşılaştırma öncesi bu harfleri elle çeviriyoruz, ayrıca
+    fazladan boşlukları ve noktalama işaretlerini de sadeleştiriyoruz.
+    """
+    if metin is None:
+        return ""
+    metin = str(metin).strip()
+    metin = metin.replace("İ", "i").replace("I", "ı")
+    metin = metin.lower()
+    metin = re.sub(r"[._\-]+", " ", metin)   # noktalama -> boşluk
+    metin = re.sub(r"\s+", " ", metin).strip()
+    return metin
+
+
+def dosya_govdesi(dosya_adi):
+    """Dosya adından uzantıyı atar (Ahmet Yılmaz.pdf -> Ahmet Yılmaz)."""
+    return os.path.splitext(dosya_adi)[0]
+
+
+def kelime_benzerligi(isim_norm, dosya_govde_norm):
+    """
+    İsmin, bir dosya adı gövdesiyle ne kadar benzediğini 0-1 arası döner.
+    Kelime kelime en iyi eşleşmeye bakar; böylece dosya adında
+    'Egitim Raporu' gibi fazladan kelimeler olsa da isim kelimeleri
+    doğru şekilde karşılaştırılır.
+    """
+    isim_kelimeler = isim_norm.split()
+    dosya_kelimeler = dosya_govde_norm.split()
+    if not isim_kelimeler or not dosya_kelimeler:
+        return 0.0
+
+    toplam = 0.0
+    for ik in isim_kelimeler:
+        en_iyi = max(
+            (difflib.SequenceMatcher(None, ik, dk).ratio() for dk in dosya_kelimeler),
+            default=0.0,
+        )
+        toplam += en_iyi
+    return toplam / len(isim_kelimeler)
+
+
+def belge_eslestir(isim, dosyalar):
+    """
+    Bir katılımcı adını klasördeki dosyalarla karşılaştırır.
+    Dönüş: ("kesin", dosya_adi, 1.0) | ("olasi", dosya_adi, oran) | ("yok", None, 0.0)
+    """
+    isim_norm = turkce_normallestir(isim)
+
+    # 1) Kesin eşleşme: isim, dosya adının içinde birebir geçiyor mu?
+    for dosya in dosyalar:
+        if isim_norm in turkce_normallestir(dosya_govdesi(dosya)):
+            return ("kesin", dosya, 1.0)
+
+    # 2) Kesin yoksa: yazım hatalarına toleranslı bulanık eşleşme dene
+    en_iyi_dosya, en_iyi_oran = None, 0.0
+    for dosya in dosyalar:
+        oran = kelime_benzerligi(isim_norm, turkce_normallestir(dosya_govdesi(dosya)))
+        if oran > en_iyi_oran:
+            en_iyi_oran, en_iyi_dosya = oran, dosya
+
+    if en_iyi_dosya is not None and en_iyi_oran >= BULANIK_ESIK:
+        return ("olasi", en_iyi_dosya, en_iyi_oran)
+
+    return ("yok", None, 0.0)
 
 # ---------------------------------------------------------------------------
 # Renk / stil sabitleri
@@ -30,6 +108,7 @@ RENK_MAVI = "#2563eb"
 RENK_MAVI_KOYU = "#1d4ed8"
 RENK_YESIL = "#16a34a"
 RENK_KIRMIZI = "#dc2626"
+RENK_TURUNCU = "#d97706"
 RENK_METIN = "#1e293b"
 RENK_METIN_SOFT = "#64748b"
 
@@ -168,9 +247,15 @@ class EgitimTakipUygulamasi(tk.Tk):
         self.sidebar_liste.delete(*self.sidebar_liste.get_children())
         for i, e in enumerate(self.egitimler):
             eksik_sayi = len(e.get("eksikler", []))
+            olasi_sayi = len(e.get("olasi_eslesmeler", []))
             etiket = f"  {e['ad']}"
             if e.get("son_inceleme"):
-                etiket += f"   ({eksik_sayi} eksik)" if eksik_sayi else "   ✅"
+                parcalar = []
+                if eksik_sayi:
+                    parcalar.append(f"{eksik_sayi} eksik")
+                if olasi_sayi:
+                    parcalar.append(f"{olasi_sayi} olası")
+                etiket += f"   ({', '.join(parcalar)})" if parcalar else "   ✅"
             self.sidebar_liste.insert("", "end", iid=str(i), text=etiket)
 
         if secili_index is not None:
@@ -210,6 +295,7 @@ class EgitimTakipUygulamasi(tk.Tk):
             "katilimcilar": [],
             "teslim_edenler": [],
             "eksikler": [],
+            "olasi_eslesmeler": [],
         }
         self.egitimler.append(yeni_kayit)
         veri_kaydet(self.egitimler)
@@ -276,13 +362,16 @@ class EgitimTakipUygulamasi(tk.Tk):
         toplam = len(e.get("katilimcilar", []))
         teslim = len(e.get("teslim_edenler", []))
         eksik = len(e.get("eksikler", []))
+        olasi = len(e.get("olasi_eslesmeler", []))
 
         self._istatistik_karti(kart_cerceve, "Toplam Katılımcı", toplam, RENK_MAVI).pack(
-            side="left", fill="x", expand=True, padx=(0, 8))
-        self._istatistik_karti(kart_cerceve, "Belgesini Teslim Eden", teslim, RENK_YESIL).pack(
-            side="left", fill="x", expand=True, padx=8)
-        self._istatistik_karti(kart_cerceve, "Belgesi Eksik", eksik, RENK_KIRMIZI).pack(
-            side="left", fill="x", expand=True, padx=(8, 0))
+            side="left", fill="x", expand=True, padx=(0, 6))
+        self._istatistik_karti(kart_cerceve, "Teslim Eden", teslim, RENK_YESIL).pack(
+            side="left", fill="x", expand=True, padx=6)
+        self._istatistik_karti(kart_cerceve, "Olası Eşleşme", olasi, RENK_TURUNCU).pack(
+            side="left", fill="x", expand=True, padx=6)
+        self._istatistik_karti(kart_cerceve, "Eksik", eksik, RENK_KIRMIZI).pack(
+            side="left", fill="x", expand=True, padx=(6, 0))
 
         # ----- Arama + filtre çubuğu -----
         arac_cubugu = tk.Frame(dis, bg=RENK_ARKAPLAN)
@@ -299,7 +388,8 @@ class EgitimTakipUygulamasi(tk.Tk):
         filtre_cerceve = tk.Frame(arac_cubugu, bg=RENK_ARKAPLAN)
         filtre_cerceve.pack(side="left", padx=(12, 0))
         self._filtre_butonlari = {}
-        for anahtar, etiket in [("tumu", "Tümü"), ("teslim", "Teslim Edenler"), ("eksik", "Eksikler")]:
+        for anahtar, etiket in [("tumu", "Tümü"), ("teslim", "Teslim Edenler"),
+                                 ("olasi", "Olası Eşleşmeler"), ("eksik", "Eksikler")]:
             b = tk.Button(filtre_cerceve, text=etiket, font=FONT_KUCUK, relief="flat",
                           cursor="hand2", padx=10, pady=5,
                           command=lambda a=anahtar: self._filtre_uygula(a))
@@ -312,17 +402,21 @@ class EgitimTakipUygulamasi(tk.Tk):
                                   highlightthickness=1)
         tablo_cerceve.pack(fill="both", expand=True)
 
-        kolonlar = ("sira", "ad", "durum")
+        kolonlar = ("sira", "ad", "durum", "detay")
         self.tablo = ttk.Treeview(tablo_cerceve, columns=kolonlar, show="headings",
                                    style="Detay.Treeview")
         self.tablo.heading("sira", text="#")
         self.tablo.heading("ad", text="Ad Soyad")
         self.tablo.heading("durum", text="Durum")
-        self.tablo.column("sira", width=50, anchor="center")
-        self.tablo.column("ad", width=320, anchor="w")
-        self.tablo.column("durum", width=180, anchor="center")
+        self.tablo.heading("detay", text="Eşleşen Dosya / Not")
+        self.tablo.column("sira", width=45, anchor="center")
+        self.tablo.column("ad", width=260, anchor="w")
+        self.tablo.column("durum", width=150, anchor="center")
+        self.tablo.column("detay", width=260, anchor="w")
         self.tablo.tag_configure("teslim", foreground=RENK_YESIL)
         self.tablo.tag_configure("eksik", foreground=RENK_KIRMIZI)
+        self.tablo.tag_configure("olasi", foreground=RENK_TURUNCU)
+        self.tablo.bind("<Double-1>", self._olasi_eslesme_karar)
         self.tablo.pack(side="left", fill="both", expand=True)
 
         dikey = ttk.Scrollbar(tablo_cerceve, orient="vertical", command=self.tablo.yview)
@@ -372,22 +466,63 @@ class EgitimTakipUygulamasi(tk.Tk):
 
         satirlar = []
         for isim in e.get("teslim_edenler", []):
-            satirlar.append((isim, "✅ Teslim Etti", "teslim"))
+            satirlar.append((isim, "✅ Teslim Etti", "teslim", ""))
+        for olasi in e.get("olasi_eslesmeler", []):
+            detay = f"{olasi['dosya']}  (%{olasi['oran']} benzer — çift tıkla)"
+            satirlar.append((olasi["isim"], "⚠️ Olası Eşleşme", "olasi", detay))
         for isim in e.get("eksikler", []):
-            satirlar.append((isim, "❌ Eksik", "eksik"))
+            satirlar.append((isim, "❌ Eksik", "eksik", ""))
         satirlar.sort(key=lambda s: str(s[0]))
 
-        if self.aktif_filtre == "teslim":
-            satirlar = [s for s in satirlar if s[2] == "teslim"]
-        elif self.aktif_filtre == "eksik":
-            satirlar = [s for s in satirlar if s[2] == "eksik"]
+        if self.aktif_filtre in ("teslim", "olasi", "eksik"):
+            satirlar = [s for s in satirlar if s[2] == self.aktif_filtre]
 
         if arama:
             satirlar = [s for s in satirlar if arama in str(s[0]).lower()]
 
         self.tablo.delete(*self.tablo.get_children())
-        for i, (isim, durum, etiket) in enumerate(satirlar, start=1):
-            self.tablo.insert("", "end", values=(i, isim, durum), tags=(etiket,))
+        for i, (isim, durum, etiket, detay) in enumerate(satirlar, start=1):
+            self.tablo.insert("", "end", values=(i, isim, durum, detay), tags=(etiket,))
+
+    # ------------------------------------------------------------------
+    # "Olası Eşleşme" satırına çift tıklanınca onay/red penceresi
+    # ------------------------------------------------------------------
+    def _olasi_eslesme_karar(self, _event=None):
+        secim = self.tablo.selection()
+        if not secim:
+            return
+        satir = self.tablo.item(secim[0])
+        if "olasi" not in satir["tags"]:
+            return
+
+        isim = satir["values"][1]
+        e = self.egitimler[self.secili_index]
+        kayit = next((o for o in e["olasi_eslesmeler"] if o["isim"] == isim), None)
+        if not kayit:
+            return
+
+        cevap = messagebox.askyesnocancel(
+            "Olası Eşleşme",
+            f"Excel'deki isim:  {isim}\n"
+            f"Bulunan dosya:    {kayit['dosya']}\n"
+            f"Benzerlik:        %{kayit['oran']}\n\n"
+            "Bu, aynı kişinin belgesi mi?\n\n"
+            "Evet → Teslim Etti olarak işaretle\n"
+            "Hayır → Eksik olarak işaretle\n"
+            "İptal → Şimdilik karar verme"
+        )
+        if cevap is None:
+            return
+
+        e["olasi_eslesmeler"].remove(kayit)
+        if cevap:
+            e["teslim_edenler"].append(isim)
+        else:
+            e["eksikler"].append(isim)
+
+        veri_kaydet(self.egitimler)
+        self._sidebar_doldur(secili_index=self.secili_index)
+        self._detay_ekrani_ciz()
 
     # ------------------------------------------------------------------
     # Belgeleri inceleme (asıl karşılaştırma mantığı)
@@ -416,16 +551,24 @@ class EgitimTakipUygulamasi(tk.Tk):
                 return
 
             katilimcilar = [str(k) for k in df["Ad Soyad"].dropna().tolist()]
-            dosyalar = os.listdir(e["klasor_yolu"])
+            dosyalar = [d for d in os.listdir(e["klasor_yolu"])
+                        if os.path.isfile(os.path.join(e["klasor_yolu"], d))]
 
-            teslim_edenler, eksikler = [], []
+            teslim_edenler, eksikler, olasi_eslesmeler = [], [], []
             for isim in katilimcilar:
-                bulundu = any(isim.lower() in dosya.lower() for dosya in dosyalar)
-                (teslim_edenler if bulundu else eksikler).append(isim)
+                durum, dosya, oran = belge_eslestir(isim, dosyalar)
+                if durum == "kesin":
+                    teslim_edenler.append(isim)
+                elif durum == "olasi":
+                    olasi_eslesmeler.append({"isim": isim, "dosya": dosya,
+                                              "oran": round(oran * 100)})
+                else:
+                    eksikler.append(isim)
 
             e["katilimcilar"] = katilimcilar
             e["teslim_edenler"] = teslim_edenler
             e["eksikler"] = eksikler
+            e["olasi_eslesmeler"] = olasi_eslesmeler
             e["son_inceleme"] = datetime.now().strftime("%d.%m.%Y %H:%M")
             veri_kaydet(self.egitimler)
 
@@ -462,7 +605,7 @@ class EgitimTakipUygulamasi(tk.Tk):
             baslik_font = Font(color="FFFFFF", bold=True, size=11)
             kenarlik = Border(*(Side(style="thin", color="D1D5DB"),) * 4)
 
-            basliklar = ["Sıra No", "Ad Soyad", "Durum"]
+            basliklar = ["Sıra No", "Ad Soyad", "Durum", "Eşleşen Dosya / Not"]
             ws.append(basliklar)
             for hucre in ws[1]:
                 hucre.fill = baslik_dolgu
@@ -470,25 +613,33 @@ class EgitimTakipUygulamasi(tk.Tk):
                 hucre.alignment = Alignment(horizontal="center", vertical="center")
                 hucre.border = kenarlik
 
-            satirlar = ([(isim, "Teslim Etti") for isim in e["teslim_edenler"]] +
-                        [(isim, "Eksik") for isim in e["eksikler"]])
+            satirlar = ([(isim, "Teslim Etti", "") for isim in e["teslim_edenler"]] +
+                        [(o["isim"], "Olası Eşleşme (kontrol et)",
+                          f"{o['dosya']} (%{o['oran']} benzer)")
+                         for o in e.get("olasi_eslesmeler", [])] +
+                        [(isim, "Eksik", "") for isim in e["eksikler"]])
             satirlar.sort(key=lambda s: s[0])
 
             yesil_dolgu = PatternFill(start_color="DCFCE7", end_color="DCFCE7", fill_type="solid")
+            turuncu_dolgu = PatternFill(start_color="FEF3C7", end_color="FEF3C7", fill_type="solid")
             kirmizi_dolgu = PatternFill(start_color="FEE2E2", end_color="FEE2E2", fill_type="solid")
+            renk_haritasi = {"Teslim Etti": yesil_dolgu,
+                              "Olası Eşleşme (kontrol et)": turuncu_dolgu,
+                              "Eksik": kirmizi_dolgu}
 
-            for i, (isim, durum) in enumerate(satirlar, start=1):
-                ws.append([i, isim, durum])
+            for i, (isim, durum, detay) in enumerate(satirlar, start=1):
+                ws.append([i, isim, durum, detay])
                 satir_no = ws.max_row
-                renk = yesil_dolgu if durum == "Teslim Etti" else kirmizi_dolgu
+                renk = renk_haritasi[durum]
                 for hucre in ws[satir_no]:
                     hucre.fill = renk
                     hucre.border = kenarlik
-                    hucre.alignment = Alignment(horizontal="left" if hucre.column == 2 else "center")
+                    hucre.alignment = Alignment(horizontal="left" if hucre.column in (2, 4) else "center")
 
             ws.column_dimensions["A"].width = 10
-            ws.column_dimensions["B"].width = 34
-            ws.column_dimensions["C"].width = 18
+            ws.column_dimensions["B"].width = 30
+            ws.column_dimensions["C"].width = 24
+            ws.column_dimensions["D"].width = 34
             ws.freeze_panes = "A2"
 
             # Özet sayfası
@@ -497,6 +648,7 @@ class EgitimTakipUygulamasi(tk.Tk):
             ozet.append(["Son İnceleme", e["son_inceleme"]])
             ozet.append(["Toplam Katılımcı", len(e["katilimcilar"])])
             ozet.append(["Teslim Eden", len(e["teslim_edenler"])])
+            ozet.append(["Olası Eşleşme", len(e.get("olasi_eslesmeler", []))])
             ozet.append(["Eksik", len(e["eksikler"])])
             ozet.column_dimensions["A"].width = 20
             ozet.column_dimensions["B"].width = 30
